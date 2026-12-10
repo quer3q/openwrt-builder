@@ -1,0 +1,161 @@
+name: Build
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: wr3000e
+            name: Cudy WR3000E v1
+            profile: cudy_wr3000e-v1
+            target: mediatek/filogic
+            files: files/wr3000e
+            packages: luci
+            partsize: false
+          - id: r3s
+            name: NanoPi R3S
+            profile: friendlyarm_nanopi-r3s
+            target: rockchip/armv8
+            files: files/nanopi-r3s
+            packages: >-
+              -dnsmasq dnsmasq-full luci parted losetup resize2fs ethtool
+              kmod-tcp-bbr wget-ssl xcore-panel numa luci-app-numa zapret2
+              luci-app-zapret2
+            partsize: true
+    env:
+      ID: ${{ matrix.id }}
+      NAME: ${{ matrix.name }}
+      PROFILE: ${{ matrix.profile }}
+      TARGET: ${{ matrix.target }}
+      FILES: ${{ matrix.files }}
+      PACKAGES: ${{ matrix.packages }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # GitHub disables the cron after 60 days without commits; re-enabling resets that
+      - name: Keep schedule alive
+        if: matrix.id == 'r3s'
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+
+      - name: Check
+        id: check
+        run: |
+          ver=$(curl -fsSL https://downloads.openwrt.org/.versions.json \
+            | jq -r '[.versions_list[] | select(test("^25\\.12\\.[0-9]+$"))]
+                     | sort_by(split(".") | map(tonumber)) | last')
+          if [ -z "$ver" ] || [ "$ver" = null ]; then echo "no 25.12.x version" >&2; exit 1; fi
+
+          feeds="$FILES/etc/apk/repositories.d/customfeeds.list"
+          pkgs=""
+          expect=""
+          if [ -f "$feeds" ]; then
+            while read -r repo; do
+              tag=$(gh release view -R "quer3q/$repo" --json tagName -q .tagName)
+              [ -n "$tag" ] || { echo "no release for $repo" >&2; exit 1; }
+              pkg="${repo%-openwrt}"
+              pkgs+="$pkg ${tag#v}"$'\n'
+              expect+="$pkg - ${tag#v}"$'\n'
+              # pin the build to the checked tag, so a release mid-run can't change it
+              sed -n "s#/quer3q/$repo/releases/latest/download/#/quer3q/$repo/releases/download/$tag/#p" "$feeds" >> pinned.list
+            done < <(sed -n 's#.*github\.com/quer3q/\([^/]*\)/.*#\1#p' "$feeds")
+          fi
+
+          {
+            echo "Target: $NAME"
+            echo "Profile: $PROFILE"
+            echo "OpenWrt: $ver"
+            printf '%s' "$pkgs"
+            echo "Commit: $GITHUB_SHA"
+          } > notes
+          tag="$ID-$ver-$(sha256sum notes | cut -c1-7)"
+
+          {
+            echo "tag=$tag"
+            echo "version=$ver"
+            echo "expect<<EOF_EXPECT"
+            printf '%s' "$expect"
+            echo "EOF_EXPECT"
+          } >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file libncurses-dev zlib1g-dev gawk git \
+            gettext libssl-dev xsltproc rsync wget unzip python3 zstd
+
+      - name: Download Image Builder
+        if: steps.check.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          wget -q "https://downloads.openwrt.org/releases/$VERSION/targets/$TARGET/openwrt-imagebuilder-$VERSION-${TARGET//\//-}.Linux-x86_64.tar.zst"
+          tar --zstd -xf openwrt-imagebuilder-*.tar.zst
+          mv openwrt-imagebuilder-*/ imagebuilder/
+
+      - name: Add own feeds
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          [ -f pinned.list ] || exit 0
+          cat pinned.list >> imagebuilder/repositories
+          cp "$FILES"/etc/apk/keys/*.pem imagebuilder/keys/
+
+      - name: Set partition sizes
+        if: steps.check.outputs.skip != 'true' && matrix.partsize
+        run: |
+          sed -i 's/CONFIG_TARGET_KERNEL_PARTSIZE=.*/CONFIG_TARGET_KERNEL_PARTSIZE=32/' imagebuilder/.config
+          sed -i 's/CONFIG_TARGET_ROOTFS_PARTSIZE=.*/CONFIG_TARGET_ROOTFS_PARTSIZE=512/' imagebuilder/.config
+
+      - name: Build image
+        if: steps.check.outputs.skip != 'true'
+        run: make -C imagebuilder image PROFILE="$PROFILE" FILES="$GITHUB_WORKSPACE/$FILES" PACKAGES="$PACKAGES"
+
+      - name: Check manifest
+        if: steps.check.outputs.skip != 'true'
+        env:
+          EXPECT: ${{ steps.check.outputs.expect }}
+        run: |
+          manifest=$(ls imagebuilder/bin/targets/"$TARGET"/*.manifest)
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            grep -Fxq -- "$line" "$manifest" || { echo "missing in manifest: $line" >&2; exit 1; }
+          done <<< "$EXPECT"
+
+      - name: Release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          mapfile -t assets < <(find "imagebuilder/bin/targets/$TARGET" -maxdepth 1 -type f)
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$NAME $VERSION" \
+            --notes-file notes "${assets[@]}"
+
+      # runs on skipped days too, so a failed cleanup gets retried
+      - name: Keep the newest 3 releases of this target
+        run: |
+          gh release list --limit 1000 --json tagName,publishedAt \
+            -q "map(select(.tagName | startswith(\"$ID-\"))) | sort_by(.publishedAt) | reverse | .[3:][].tagName" \
+            | while read -r old; do
+                gh release delete "$old" --cleanup-tag --yes
+              done

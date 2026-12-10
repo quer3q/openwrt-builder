@@ -1,0 +1,21 @@
+#!/bin/sh
+# Packet steering + RFS, eth1 pause frames, flow offloading, DNS cache.
+# Idempotent: uci-defaults re-run after every sysupgrade.
+uci set network.globals.packet_steering='2'
+uci set network.globals.steering_flows='128'
+
+sec=$(uci show network | sed -n "s/^network\.\([^.]*\)\.name='eth1'$/\1/p" | head -n1)
+if [ -z "$sec" ]; then
+	sec=$(uci add network device)
+	uci set network."$sec".name='eth1'
+fi
+uci set network."$sec".rxpause='1'
+uci set network."$sec".txpause='1'
+
+uci commit network
+
+uci set firewall.@defaults[0].flow_offloading='1'
+uci commit firewall
+uci set dhcp.@dnsmasq[0].cachesize='1000'
+uci commit dhcp
+exit 0
